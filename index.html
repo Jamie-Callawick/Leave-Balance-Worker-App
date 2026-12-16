@@ -536,9 +536,20 @@
           <div class="option-label">Include leave anniversary dates</div>
           <div class="option-desc">Adds a "Leave Anniversary Date - [code]" column after each leave code, from the payroll's next entitlement / anniversary date (dd/MM/yyyy)</div>
         </div>
-        <select id="include-anniv" onchange="runConversion()">
+        <select id="include-anniv" onchange="setVisible('smartly-anniv-option', selectedProvider === 'smartly' && includeAnniv()); runConversion()">
           <option value="yes">Yes — include them</option>
           <option value="no">No — balances only</option>
+        </select>
+      </div>
+
+      <div class="option-row hidden" id="smartly-anniv-option">
+        <div>
+          <div class="option-label">Smartly anniversary dates</div>
+          <div class="option-desc">Smartly exports the <em>last</em> anniversary (on or before the Period End Date). Roll it forward to the next anniversary, or pass it through as exported</div>
+        </div>
+        <select id="smartly-anniv-mode" onchange="runConversion()">
+          <option value="next">Next anniversary (rolled forward)</option>
+          <option value="last">As exported (last anniversary)</option>
         </select>
       </div>
 
@@ -590,6 +601,11 @@
   // Most Smartly exports give Balance (Hours); some (e.g. Age Care Central) leave
   // hours blank and only populate Balance (Days).
   let annualLeaveUnits = new Set();
+  // Smartly: "Period End Date" from the export header (Date, or null), and anniversary
+  // stats for the preview notice. Smartly's "Anniversary" column is the LAST anniversary
+  // (always on/before the period end); Simplifi wants the next one, so it's rolled forward.
+  let smartlyPeriodEnd = null;
+  let smartlyAnnivStats = null;
   // IMS Total Leave report: units seen per balance field (e.g. AL in hours,
   // SL / Alt in days) so the preview can flag them.
   let imsTotalUnits = {};
@@ -601,19 +617,20 @@
 
   // ── Per-provider output columns ────────────────────────────────────────────
   const PROVIDER_COLUMNS = {
-    // Smartly: standard import codes
+    // Smartly: standard import codes. `anniv` marks leave types Smartly can give an
+    // "Anniversary" date for (per leave-type row, so it's pivoted in convert, not via addAnniv).
     // Source: https://smartly.co.nz/support/help-centre/employer/timesheets/timesheet-import-from-a-third-party-provider
     smartly: [
-      { code: '#60', label: 'Sick Leave Taken' },
+      { code: '#60', label: 'Sick Leave Taken', anniv: 'Anniversary' },
       { code: '#61', label: 'Alt Public Holidays Taken' },
       { code: '#62', label: 'Statutory Holiday Taken' },
       { code: '#63', label: 'Bereavement Leave Taken' },
       { code: '#64', label: 'Lieu Taken' },
-      { code: '#65', label: 'Long Service Leave Taken' },
+      { code: '#65', label: 'Long Service Leave Taken', anniv: 'Anniversary' },
       { code: '#66', label: 'LWOP Taken' },
-      { code: '#67', label: 'Domestic Leave Taken' },
-      { code: '#70', label: 'Annual Leave Taken' },
-      { code: 'AL Accrued', label: 'Annual Leave Accrued (weeks, raw from Smartly)' },
+      { code: '#67', label: 'Domestic Leave Taken', anniv: 'Anniversary' },
+      { code: '#70', label: 'Annual Leave Taken', anniv: 'Anniversary' },
+      { code: 'AL Accrued', label: 'Annual Leave Accrued (weeks, raw from Smartly)', anniv: 'Anniversary', annivFrom: '#70' },
       { code: '#71', label: 'Special Leave Taken' },
       { code: '#81', label: 'Alt Public Holidays Earned' },
       { code: '#84', label: 'Lieu Earned' },
@@ -691,6 +708,7 @@
     getProviderColumns().forEach(c => selectedCodes.add(c.code));
     updateToggleBtn();
     setVisible('anniv-option', providerHasAnniv());
+    setVisible('smartly-anniv-option', selectedProvider === 'smartly' && includeAnniv());
     setVisible('crystal-scope-option', selectedProvider === 'crystal' && !!(crystalReports.annual && crystalReports.other));
     getProviderColumns().forEach(({ code, label }) => {
       const item = document.createElement('label');
@@ -754,6 +772,21 @@
     const m = (v || '').trim().match(/^(\d{1,2})\/(\d{1,2})\/(\d{4})$/);
     return m ? `${m[1].padStart(2, '0')}/${m[2].padStart(2, '0')}/${m[3]}` : '';
   }
+  // Smartly "Anniversary" (d/MM/yyyy, last anniversary) → dd/MM/yyyy. In 'next' mode
+  // it's moved forward a year at a time until it's after the Period End Date.
+  // 29 Feb lands on 28 Feb in non-leap years. Blank if empty / unparseable.
+  function smartlyAnnivDate(v, mode) {
+    const m = (v || '').trim().match(/^(\d{1,2})\/(\d{1,2})\/(\d{4})$/);
+    if (!m) return '';
+    let [d, mo, y] = [+m[1], +m[2], +m[3]];
+    if (mode === 'next' && smartlyPeriodEnd) {
+      const at = yr => new Date(yr, mo - 1, Math.min(d, new Date(yr, mo, 0).getDate()));
+      while (at(y) <= smartlyPeriodEnd) y++;
+      d = at(y).getDate();
+    }
+    return `${String(d).padStart(2, '0')}/${String(mo).padStart(2, '0')}/${y}`;
+  }
+
   // Adds the anniversary date for `field` to an output row (blank when the balance was skipped)
   function addAnniv(row, r, field) {
     const col = getProviderColumns().find(c => c.code === field);
@@ -831,6 +864,8 @@
 
       // Parse: skip 5 metadata rows, row 5 (index 5) is the header
       parse: (lines) => {
+        const pe = (lines[3] || '').match(/Period End Date:\s*(\d{1,2})\/(\d{1,2})\/(\d{4})/);
+        smartlyPeriodEnd = pe ? new Date(+pe[3], +pe[2] - 1, +pe[1]) : null;
         const headers = parseCSVLine(lines[5]);
         const rows = [];
         for (let i = 6; i < lines.length; i++) {
@@ -852,6 +887,9 @@
         // Build a map: empCode → { leaveCode: balance, ... }
         const empMap = new Map();
         annualLeaveUnits = new Set();
+        const annivMode = (document.getElementById('smartly-anniv-mode') || {}).value || 'next';
+        smartlyAnnivStats = { alEmps: 0, alWithDate: 0, otherWithDate: 0,
+          rolled: annivMode === 'next' && !!smartlyPeriodEnd, noPeriodEnd: !smartlyPeriodEnd };
 
         for (const r of rows) {
           const empCode  = r['Employee Code'] || '';
@@ -870,6 +908,16 @@
             balance = r['Balance'];
           }
           const leaveCode = mapLeaveCode(r['Leave Type']);
+
+          // Anniversary date for this leave type (Smartly gives it per leave-type row).
+          // Stored before the zero-skip so AL Accrued can still use the AL date.
+          const anniv = smartlyAnnivDate(r['Anniversary'], annivMode);
+          if (isAnnual) { smartlyAnnivStats.alEmps++; if (anniv) smartlyAnnivStats.alWithDate++; }
+          else if (anniv) smartlyAnnivStats.otherWithDate++;
+          if (anniv) {
+            if (!empMap.has(empCode)) empMap.set(empCode, {});
+            empMap.get(empCode)[leaveCode + '|anniv'] = anniv;
+          }
 
           // Annual Leave accrued — passed through raw from the "Accrued" column
           // (in the row's Unit, normally Weeks). Captured independently of the
@@ -892,13 +940,21 @@
           empMap.get(empCode)[leaveCode] = balance;
         }
 
-        // Flatten to array of rows, one per employee
-        const activeCodes = getActiveColumns();
-        return Array.from(empMap.entries()).map(([empCode, balances]) => {
-          const row = { 'Employee Code': empCode };
-          activeCodes.forEach(code => { row[code] = balances[code] || ''; });
-          return row;
-        });
+        // Flatten to array of rows, one per employee. Each anniversary column is blank
+        // when its balance is. Employees holding only anniversary dates (every balance
+        // skipped) are dropped, as before.
+        const activeCols = getProviderColumns().filter(c => selectedCodes.has(c.code));
+        return Array.from(empMap.entries())
+          .filter(([, balances]) => Object.keys(balances).some(k => !k.endsWith('|anniv')))
+          .map(([empCode, balances]) => {
+            const row = { 'Employee Code': empCode };
+            activeCols.forEach(c => {
+              row[c.code] = balances[c.code] || '';
+              if (c.anniv) row[ANNIV_PREFIX + c.code] =
+                row[c.code] === '' ? '' : (balances[(c.annivFrom || c.code) + '|anniv'] || '');
+            });
+            return row;
+          });
       }
     }
     ,
@@ -1637,6 +1693,20 @@
     runConversion();
   }
 
+  // Smartly anniversary summary for the preview notice (null if the file has none)
+  function smartlyAnnivNotice() {
+    const st = smartlyAnnivStats;
+    if (!st || (!st.alWithDate && !st.otherWithDate)) return null;
+    const how = st.noPeriodEnd
+      ? 'No Period End Date found, so dates are as exported (last anniversary) — check before importing.'
+      : st.rolled ? 'Dates are rolled forward to the next anniversary after the Period End Date.'
+                  : 'Dates are as exported (last anniversary).';
+    const blanks = st.alEmps - st.alWithDate;
+    return { warn: st.noPeriodEnd,
+      text: `ℹ Anniversary dates: ${st.alWithDate} of ${st.alEmps} Annual Leave records have one` +
+            (blanks ? ` (${blanks} blank in Smartly — left blank in the output)` : '') + `. ${how}` };
+  }
+
   // ── Conversion ─────────────────────────────────────────────────────────────
   function runConversion() {
     if (!parsedRows.length || !PROVIDERS[selectedProvider]) return;
@@ -1661,11 +1731,15 @@
     const alDays = selectedProvider === 'smartly' && annualLeaveUnits.has('Days') && cols.includes('#70');
     const alMixed = alDays && annualLeaveUnits.has('Hours');
     const unitEl = document.getElementById('al-unit-notice');
-    if (alDays) {
-      unitEl.className = 'status show warn';
-      unitEl.textContent = alMixed
+    const annivNote = selectedProvider === 'smartly' && includeAnniv() ? smartlyAnnivNotice() : null;
+    if (alDays || annivNote) {
+      const lines = [];
+      if (alDays) lines.push(alMixed
         ? '⚠ Annual Leave (#70) is MIXED in this file: some employees in hours, some in days (Balance (Hours) was blank for those rows). Check before importing.'
-        : '⚠ Annual Leave (#70) balances are in DAYS for this file — the export has no Balance (Hours) values. Make sure the import treats #70 as days.';
+        : '⚠ Annual Leave (#70) balances are in DAYS for this file — the export has no Balance (Hours) values. Make sure the import treats #70 as days.');
+      if (annivNote) lines.push(annivNote.text);
+      unitEl.className = 'status show ' + (alDays || (annivNote && annivNote.warn) ? 'warn' : 'info');
+      unitEl.innerHTML = lines.map(esc).join('<br>');
     } else if (selectedProvider === 'ims-total-leave' && getActiveColumns().length) {
       const parts = getActiveColumns().map(f => {
         const u = imsTotalUnits[f] ? [...imsTotalUnits[f]].join('/') : '—';
